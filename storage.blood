@@ -1,0 +1,238 @@
+namespace bloody_torrent
+
+/// Multi-file disk storage for a torrent.
+/// Holds open read-write file descriptors for every file in the torrent so
+/// workers can read/write pieces at exact offsets with `pread`/`pwrite`.
+pub linear struct TorrentStorage {
+    pub root_dir: str,
+    pub paths: Vec<str>,
+    fds: Vec<std.os.Fd>,
+}
+
+priv fn join_file_path(root_dir: str, parts: [str]) -> str {
+    let p: str = root_dir.clone()
+    for i in 0..parts.len {
+        p = std.path.join(p, parts[i])
+    }
+    p
+}
+
+pub fn TorrentStorage.open(root_dir: str, meta: TorrentMeta) -> TorrentStorage needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root_dir)?
+    let paths: Vec<str> = Vec.with_capacity<str>(meta.files.len())
+    let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    errdefer Vec.drain_with<std.os.Fd>(move fds, { move fd => std.sys.Fs.close_quiet(move fd) })
+
+    for i in 0..meta.files.len() {
+        let entry: view FileEntry = meta.files[i]
+        let full_path: str = join_file_path(root_dir, entry.path_parts)
+        let parent_dir: Option<str> = (try std.path.parent(full_path)).ok()
+        if parent_dir is .Some(pd) {
+            if !pd.is_empty() {
+                std.sys.Fs.make_dir_all(pd)?
+            }
+        }
+        let fd: std.os.Fd = std.sys.Fs.open(full_path, std.sys.OpenHow.ReadWriteCreate)?
+        let cur_size: u64 = std.sys.Fs.size(fd) catch {
+            err => {
+                std.sys.Fs.close_quiet(move fd)
+                fail err
+            }
+        }
+        if cur_size > entry.length {
+            std.sys.Fs.truncate(fd, entry.length) catch {
+                err => {
+                    std.sys.Fs.close_quiet(move fd)
+                    fail err
+                }
+            }
+        }
+        paths.push(full_path)
+        Vec.push_linear<std.os.Fd>(mut fds, move fd)
+    }
+
+    TorrentStorage {
+        root_dir: root_dir.clone(),
+        paths: move paths,
+        fds: move fds,
+    }
+}
+
+pub fn TorrentStorage.close(move st: TorrentStorage) needs { std.sys.Fs } {
+    let TorrentStorage { root_dir: _, paths: _, fds } = move st
+    Vec.drain_with<std.os.Fd>(move fds, { move fd => std.sys.Fs.close_quiet(move fd) })
+}
+
+priv fn write_all_at(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let written: u64 = 0u64
+    let total: u64 = data.len
+    while written < total {
+        let n: u64 = std.sys.Fs.write_at(fd, at + written, data[written..total])?
+        if n == 0u64 {
+            fail std.sys.io_of(std.os.EIO, "short write_at")
+        }
+        written += n
+    }
+}
+
+priv fn read_exact_slice_at(fd: std.os.Fd, at: u64, len: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let got: u64 = 0u64
+    while got < len {
+        let before: u64 = out.len()
+        let n: u64 = std.sys.Fs.read_at(fd, at + got, len - got, mut out)?
+        if n == 0u64 || out.len() == before {
+            return false
+        }
+        got += n
+    }
+    true
+}
+
+/// Writes a verified piece into its target file slice(s).
+pub fn TorrentStorage.write_piece(st: TorrentStorage, meta: TorrentMeta, piece_idx: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let slices: Vec<FileSlice> = meta.piece_slices(piece_idx)
+    for i in 0..slices.len() {
+        let s: FileSlice = slices[i]
+        let fd: view std.os.Fd = st.fds[s.file_idx]
+        write_all_at(fd, s.file_offset, data[s.piece_offset..s.piece_offset + s.len])?
+    }
+}
+
+/// Reads a piece from disk into `buf` (cleared first). Returns false if any slice is short/missing.
+pub fn TorrentStorage.read_piece_into(st: TorrentStorage, meta: TorrentMeta, piece_idx: u64, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    buf.clear()
+    let slices: Vec<FileSlice> = meta.piece_slices(piece_idx)
+    for i in 0..slices.len() {
+        let s: FileSlice = slices[i]
+        let fd: view std.os.Fd = st.fds[s.file_idx]
+        let ok: bool = read_exact_slice_at(fd, s.file_offset, s.len, mut buf)?
+        if !ok {
+            return false
+        }
+    }
+    buf.len() == meta.piece_size(piece_idx)
+}
+
+/// Ensures every file on disk has exact length (including 0-byte files).
+pub fn TorrentStorage.finalize_sizes(st: TorrentStorage, meta: TorrentMeta) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..meta.files.len() {
+        let fd: view std.os.Fd = st.fds[i]
+        let cur: u64 = std.sys.Fs.size(fd)?
+        if cur != meta.files[i].length {
+            std.sys.Fs.truncate(fd, meta.files[i].length)?
+        }
+    }
+}
+
+/// Verifies all existing pieces on disk against SHA-1 hashes (supports resume).
+/// Returns `(completed_flags, completed_count, completed_bytes)`.
+pub fn TorrentStorage.verify_existing(st: TorrentStorage, meta: TorrentMeta) -> (Vec<bool>, u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = meta.num_pieces()
+    let have: Vec<bool> = Vec.filled<bool>(n, false)
+    let done_pieces: u64 = 0u64
+    let done_bytes: u64 = 0u64
+
+    // Check file sizes first so we skip reading pieces that extend past current EOF.
+    let file_sizes: Vec<u64> = Vec.with_capacity<u64>(meta.files.len())
+    for i in 0..meta.files.len() {
+        let sz: u64 = std.sys.Fs.size(st.fds[i])?
+        file_sizes.push(sz)
+    }
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(meta.piece_length)
+    for idx in 0..n {
+        let slices: Vec<FileSlice> = meta.piece_slices(idx)
+        let present: bool = for j in 0..slices.len() {
+            let s: FileSlice = slices[j]
+            if file_sizes[s.file_idx] < s.file_offset + s.len {
+                break false
+            }
+        } else {
+            true
+        }
+        if !present {
+            continue
+        }
+        let ok: bool = st.read_piece_into(meta, idx, mut buf)?
+        if ok {
+            let digest: [u8; 20] = sha1(buf.view_of())
+            if hash_eq(digest, meta.piece_hashes[idx]) {
+                have[idx] = true
+                done_pieces += 1u64
+                done_bytes += meta.piece_size(idx)
+            }
+        }
+    }
+
+    (move have, done_pieces, done_bytes)
+}
+
+test "storage writes multi-file pieces and verifies on resume" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-storage-") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let p0_data: Vec<u8> = Vec.filled<u8>(64u64, 'A')
+        let p1_data: Vec<u8> = Vec.filled<u8>(36u64, 'B')
+        let h0: [u8; 20] = sha1(p0_data)
+        let h1: [u8; 20] = sha1(p1_data)
+
+        let meta: TorrentMeta = TorrentMeta {
+            info_hash: h0,
+            info_hash_hex: hex_encode(h0),
+            name: "test-bundle",
+            piece_length: 64u64,
+            total_length: 100u64,
+            piece_hashes: [h0, h1],
+            files: [
+                FileEntry { path_parts: ["sub", "first.bin"], rel_path: "sub/first.bin", length: 50u64, offset: 0u64 },
+                FileEntry { path_parts: ["second.bin"], rel_path: "second.bin", length: 50u64, offset: 50u64 },
+            ],
+            is_multi_file: true,
+            trackers: [],
+            webseeds: [],
+        }
+
+        let st: TorrentStorage = TorrentStorage.open(tmp.path(), meta) catch {
+            std.sys.IoError { .. } => {
+                let _ = try tmp.close()
+                assert false
+                return
+            }
+        }
+        let w0: Result<(), std.sys.IoError> = try st.write_piece(meta, 0u64, p0_data)
+        assert w0.is_ok()
+        let (have1, cnt1, bytes1): (Vec<bool>, u64, u64) = st.verify_existing(meta) catch {
+            std.sys.IoError { .. } => {
+                st.close()
+                let _ = try tmp.close()
+                assert false
+                return
+            }
+        }
+        assert cnt1 == 1u64
+        assert bytes1 == 64u64
+        assert have1[0]
+        assert !have1[1]
+
+        let w1: Result<(), std.sys.IoError> = try st.write_piece(meta, 1u64, p1_data)
+        assert w1.is_ok()
+        let (have2, cnt2, bytes2): (Vec<bool>, u64, u64) = st.verify_existing(meta) catch {
+            std.sys.IoError { .. } => {
+                st.close()
+                let _ = try tmp.close()
+                assert false
+                return
+            }
+        }
+        assert cnt2 == 2u64
+        assert bytes2 == 100u64
+        assert have2[0] && have2[1]
+        st.close()
+        let closed: Result<(), std.sys.IoError> = try tmp.close()
+        assert closed.is_ok()
+    }
+}

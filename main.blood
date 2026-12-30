@@ -1,0 +1,215 @@
+namespace bloody_torrent
+
+priv struct CliArgs {
+    torrent_path: str,
+    output_dir: Option<str>,
+    workers: u64,
+    batch: u64,
+    enable_bt: bool,
+    enable_webseed: bool,
+    show_help: bool,
+}
+
+priv fn usage_text() -> str {
+    "Bloody Torrent v0.1.0 - Fast BitTorrent + BEP 19 Webseed client in Blood\n\nUsage:\n  bloody-torrent <file.torrent> [-o <output_dir>] [--workers N] [--batch N] [--no-bt] [--no-webseed]\n"
+}
+
+priv fn parse_cli(args: [str]) -> Option<CliArgs> {
+    let torrent_path: str = ""
+    let output_dir: Option<str> = .None
+    let workers: u64 = 12u64
+    let batch: u64 = 4u64
+    let enable_bt: bool = true
+    let enable_webseed: bool = true
+    let show_help: bool = false
+
+    let i: u64 = 0u64
+    while i < args.len {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            show_help = true
+            i += 1u64
+        } else if a == "-o" || a == "--output" {
+            if i + 1u64 >= args.len {
+                return .None
+            }
+            output_dir = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--workers" || a == "-w" {
+            if i + 1u64 >= args.len {
+                return .None
+            }
+            let n: u64 = std.num.parse_u64(args[i + 1u64]) catch {
+                std.Malformed { .. } => return .None,
+                std.Overflow { .. } => return .None,
+            }
+            if n == 0u64 || n > 64u64 {
+                return .None
+            }
+            workers = n
+            i += 2u64
+        } else if a == "--batch" || a == "-b" {
+            if i + 1u64 >= args.len {
+                return .None
+            }
+            let n: u64 = std.num.parse_u64(args[i + 1u64]) catch {
+                std.Malformed { .. } => return .None,
+                std.Overflow { .. } => return .None,
+            }
+            if n == 0u64 || n > 32u64 {
+                return .None
+            }
+            batch = n
+            i += 2u64
+        } else if a == "--no-bt" {
+            enable_bt = false
+            i += 1u64
+        } else if a == "--no-webseed" {
+            enable_webseed = false
+            i += 1u64
+        } else if a.starts_with("-") {
+            return .None
+        } else if torrent_path.is_empty() {
+            torrent_path = move a
+            i += 1u64
+        } else {
+            return .None
+        }
+    }
+
+    if !show_help && torrent_path.is_empty() {
+        return .None
+    }
+
+    .Some(CliArgs {
+        torrent_path: move torrent_path,
+        output_dir: move output_dir,
+        workers: workers,
+        batch: batch,
+        enable_bt: enable_bt,
+        enable_webseed: enable_webseed,
+        show_help: show_help,
+    })
+}
+
+priv fn run_cli(cli: CliArgs) -> u8
+    needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    if cli.show_help {
+        std.sys.Stdio.write_out(usage_text())?
+        return 0u8
+    }
+
+    let raw: Vec<u8> = std.sys.Fs.read(cli.torrent_path) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: failed to read ${cli.torrent_path}: ${std.text.show(err)}")
+            return 1u8
+        }
+    }
+
+    let meta: TorrentMeta = parse_metainfo(raw) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: invalid torrent metadata: ${std.text.show(err)}")
+            return 1u8
+        }
+    }
+
+    let out_dir: str = match cli.output_dir {
+        .Some(d) => d.clone(),
+        .None => meta.name.clone(),
+    }
+
+    let tot_mib: u64 = meta.total_length / 1_048_576u64
+    let piece_kib: u64 = meta.piece_length / 1024u64
+    std.sys.Stdio.write_out("Bloody Torrent v0.1.0\n")?
+    std.sys.Stdio.write_out("  Name:      ${meta.name}\n")?
+    std.sys.Stdio.write_out("  InfoHash:  ${meta.info_hash_hex}\n")?
+    std.sys.Stdio.write_out("  Size:      ${meta.total_length} bytes (~${tot_mib} MiB) in ${meta.files.len()} file(s)\n")?
+    std.sys.Stdio.write_out("  Pieces:    ${meta.num_pieces()} x ${piece_kib} KiB\n")?
+    std.sys.Stdio.write_out("  Trackers:  ${meta.trackers.len()} | Webseeds: ${meta.webseeds.len()}\n")?
+    std.sys.Stdio.write_out("  Output:    $out_dir\n")?
+
+    let cfg: DownloadConfig = DownloadConfig {
+        output_dir: out_dir.clone(),
+        webseed_workers: cli.workers,
+        webseed_batch: cli.batch,
+        max_bt_peers: 24u64,
+        enable_bt: cli.enable_bt,
+        enable_webseed: cli.enable_webseed,
+    }
+
+    let summary: DownloadSummary = download_torrent(meta, cfg) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: I/O failure: ${std.text.show(err)}")
+            return 1u8
+        }
+    }
+
+    let secs: u64 = summary.elapsed_ms / 1000u64
+    let tenths: u64 = (summary.elapsed_ms % 1000u64) / 100u64
+    let avg_bps: u64 = if summary.elapsed_ms > 0u64 { (summary.session_bytes * 1000u64) / summary.elapsed_ms } else { 0u64 }
+    let avg_mib_tenths: u64 = (avg_bps * 10u64) / 1_048_576u64
+    let avg_w: u64 = avg_mib_tenths / 10u64
+    let avg_f: u64 = avg_mib_tenths % 10u64
+
+    if summary.complete {
+        std.sys.Stdio.write_out("\nDone! Verified ${summary.completed_pieces}/${summary.total_pieces} pieces in ${secs}.${tenths}s (avg ${avg_w}.${avg_f} MiB/s, hash retries: ${summary.hash_failures}).\n")?
+        std.sys.Stdio.write_out("Saved to: $out_dir\n")?
+        0u8
+    } else {
+        std.sys.Stdio.eprintln("\nIncomplete: ${summary.completed_pieces}/${summary.total_pieces} pieces verified.")
+        2u8
+    }
+}
+
+pub fn main() -> u8 {
+    let reactor_cfg: http.ClientReactorConfig = http.ClientReactorConfig {
+        allow_http: true,
+        allow_private_ips: false,
+        max_idle_per_host: 16u64,
+        max_idle_total: 48u64,
+        idle_pool_timeout_ms: 60_000u64,
+        max_conns_per_host: 0u64,
+        read_chunk_bytes: 262_144u64,
+        max_head_bytes: 65_536u64,
+        max_stream_body_bytes: .None,
+    }
+    let redirect_cfg: http.RedirectConfig = http.RedirectConfig {
+        max_redirects: 10u32,
+        strip_sensitive_cross_origin: true,
+        allow_https_downgrade: true,
+    }
+
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let args: Vec<str> = std.os.args()
+        let .Some(cli) = parse_cli(args) else {
+            std.sys.Stdio.eprintln(usage_text())
+            return 2u8
+        }
+        provide { http.Client.Reactor(reactor_cfg) } {
+            provide { http.Client.Redirects(redirect_cfg) } {
+                run_cli(cli) catch {
+                    err => {
+                        std.sys.Stdio.eprintln("error: stdout failure: ${std.text.show(err)}")
+                        1u8
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "cli parser handles options" {
+    let raw_args: Vec<str> = ["foo.torrent", "-o", "/tmp/out", "--workers", "8", "--batch", "2", "--no-bt"]
+    let .Some(cli) = parse_cli(raw_args) else {
+        assert false
+        return
+    }
+    assert cli.torrent_path == "foo.torrent"
+    assert cli.output_dir == .Some("/tmp/out")
+    assert cli.workers == 8u64
+    assert cli.batch == 2u64
+    assert !cli.enable_bt
+    assert cli.enable_webseed
+}

@@ -1,0 +1,308 @@
+namespace bloody_torrent
+
+/// Error returned when decoding malformed bencode.
+@derive(Copy, std.Eq, std.Show)
+pub enum BencodeError {
+    UnexpectedEof,
+    InvalidByte { pos: u64 },
+    InvalidInteger { pos: u64 },
+    InvalidLength { pos: u64 },
+    NonStringDictKey { pos: u64 },
+    TrailingBytes { pos: u64 },
+    DepthExceeded,
+}
+
+pub struct BEntry {
+    pub key: Vec<u8>,
+    pub val: BValue,
+}
+
+pub enum BValue {
+    Int { value: i64 },
+    Bytes { value: Vec<u8> },
+    List { items: Vec<BValue> },
+    Dict { entries: Vec<BEntry> },
+}
+
+pub struct BDecoded {
+    pub value: BValue,
+    pub info_start: Option<u64>,
+    pub info_end: Option<u64>,
+}
+
+@derive(Copy)
+priv struct Parser {
+    pos: u64,
+    depth: u64,
+    info_start: Option<u64>,
+    info_end: Option<u64>,
+}
+
+priv const MAX_DEPTH: u64 = 64u64
+
+priv fn parse_bytes_raw(mut p: Parser, data: [u8]) -> Vec<u8> fails { BencodeError } {
+    let start: u64 = p.pos
+    let n: u64 = data.len
+    if start >= n {
+        fail .UnexpectedEof
+    }
+    let len: u64 = 0u64
+    let digits: u64 = 0u64
+    while p.pos < n && data[p.pos] != ':' {
+        let c: u8 = data[p.pos]
+        if c < '0' || c > '9' {
+            fail .InvalidLength { pos: p.pos }
+        }
+        let d: u64 = (c - '0').to_u64()
+        if len > (std.u64.MAX - d) / 10u64 {
+            fail .InvalidLength { pos: p.pos }
+        }
+        len = len * 10u64 + d
+        digits += 1u64
+        p.pos += 1u64
+    }
+    if digits == 0u64 || p.pos >= n || data[p.pos] != ':' {
+        fail .InvalidLength { pos: start }
+    }
+    p.pos += 1u64
+    if len > n - p.pos {
+        fail .UnexpectedEof
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        out.push(data[p.pos + i])
+    }
+    p.pos += len
+    out
+}
+
+priv fn parse_int(mut p: Parser, data: [u8]) -> i64 fails { BencodeError } {
+    let start: u64 = p.pos
+    let n: u64 = data.len
+    p.pos += 1u64 // skip 'i'
+    if p.pos >= n {
+        fail .UnexpectedEof
+    }
+    let neg: bool = false
+    if data[p.pos] == '-' {
+        neg = true
+        p.pos += 1u64
+    }
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    while p.pos < n && data[p.pos] != 'e' {
+        let c: u8 = data[p.pos]
+        if c < '0' || c > '9' {
+            fail .InvalidInteger { pos: p.pos }
+        }
+        let d: u64 = (c - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail .InvalidInteger { pos: p.pos }
+        }
+        acc = acc * 10u64 + d
+        digits += 1u64
+        p.pos += 1u64
+    }
+    if digits == 0u64 || p.pos >= n || data[p.pos] != 'e' {
+        fail .InvalidInteger { pos: start }
+    }
+    p.pos += 1u64 // skip 'e'
+    if neg {
+        if acc > 9223372036854775808u64 {
+            fail .InvalidInteger { pos: start }
+        }
+        if acc == 9223372036854775808u64 {
+            std.i64.MIN
+        } else {
+            0i64 - acc.to_i64()
+        }
+    } else {
+        if acc > 9223372036854775807u64 {
+            fail .InvalidInteger { pos: start }
+        }
+        acc.to_i64()
+    }
+}
+
+priv fn bytes_eq_str(bs: [u8], s: str) -> bool {
+    let sb: [u8] = s
+    if bs.len != sb.len {
+        return false
+    }
+    for i in 0..bs.len {
+        if bs[i] != sb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_value(mut p: Parser, data: [u8]) -> BValue fails { BencodeError } {
+    if p.depth >= MAX_DEPTH {
+        fail .DepthExceeded
+    }
+    let n: u64 = data.len
+    if p.pos >= n {
+        fail .UnexpectedEof
+    }
+    let c: u8 = data[p.pos]
+    if c == 'i' {
+        let v: i64 = parse_int(mut p, data)?
+        return BValue.Int { value: v }
+    }
+    if c == 'l' {
+        p.pos += 1u64
+        p.depth += 1u64
+        let items: Vec<BValue> = []
+        while p.pos < n && data[p.pos] != 'e' {
+            items.push(parse_value(mut p, data)?)
+        }
+        if p.pos >= n {
+            fail .UnexpectedEof
+        }
+        p.pos += 1u64
+        p.depth -= 1u64
+        return BValue.List { items: move items }
+    }
+    if c == 'd' {
+        let is_root: bool = p.depth == 0u64
+        p.pos += 1u64
+        p.depth += 1u64
+        let entries: Vec<BEntry> = []
+        while p.pos < n && data[p.pos] != 'e' {
+            let kc: u8 = data[p.pos]
+            if kc < '0' || kc > '9' {
+                fail .NonStringDictKey { pos: p.pos }
+            }
+            let key: Vec<u8> = parse_bytes_raw(mut p, data)?
+            let val_start: u64 = p.pos
+            let val: BValue = parse_value(mut p, data)?
+            let val_end: u64 = p.pos
+            if is_root && bytes_eq_str(key, "info") {
+                p.info_start = .Some(val_start)
+                p.info_end = .Some(val_end)
+            }
+            entries.push(BEntry { key: move key, val: move val })
+        }
+        if p.pos >= n {
+            fail .UnexpectedEof
+        }
+        p.pos += 1u64
+        p.depth -= 1u64
+        return BValue.Dict { entries: move entries }
+    }
+    if c >= '0' && c <= '9' {
+        let bs: Vec<u8> = parse_bytes_raw(mut p, data)?
+        return BValue.Bytes { value: move bs }
+    }
+    fail .InvalidByte { pos: p.pos }
+}
+
+pub fn bencode_decode(data: [u8]) -> BDecoded fails { BencodeError } {
+    let p: Parser = Parser {
+        pos: 0u64,
+        depth: 0u64,
+        info_start: .None,
+        info_end: .None,
+    }
+    let val: BValue = parse_value(mut p, data)?
+    if p.pos != data.len {
+        fail .TrailingBytes { pos: p.pos }
+    }
+    BDecoded {
+        value: move val,
+        info_start: p.info_start,
+        info_end: p.info_end,
+    }
+}
+
+pub fn bencode_decode_prefix(data: [u8]) -> BDecoded fails { BencodeError } {
+    let p: Parser = Parser {
+        pos: 0u64,
+        depth: 0u64,
+        info_start: .None,
+        info_end: .None,
+    }
+    let val: BValue = parse_value(mut p, data)?
+    BDecoded {
+        value: move val,
+        info_start: p.info_start,
+        info_end: p.info_end,
+    }
+}
+
+pub fn BValue.dict_get(v: BValue, key: str) -> Option<view BValue> from { v } {
+    match v {
+        .Dict { entries } => {
+            for i in 0..entries.len() {
+                if bytes_eq_str(entries[i].key, key) {
+                    return .Some(entries[i].val)
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn BValue.as_int(v: BValue) -> Option<i64> {
+    match v {
+        .Int { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn BValue.as_bytes(v: BValue) -> Option<[u8]> from { v } {
+    match v {
+        .Bytes { value } => .Some(value.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn BValue.as_str(v: BValue) -> Option<str> {
+    match v {
+        .Bytes { value } => {
+            let s: str = std.text.from_utf8_slice(value) catch { std.Malformed { .. } => return .None }
+            .Some(move s)
+        }
+        _ => .None,
+    }
+}
+
+pub fn BValue.as_list(v: BValue) -> Option<[BValue]> from { v } {
+    match v {
+        .List { items } => .Some(items.view_of()),
+        _ => .None,
+    }
+}
+
+test "bencode decodes dict with info span" {
+    let raw: str = "d8:announce15:http://ex/a.php4:infod6:lengthi1234e4:name4:testee"
+    let dec: BDecoded = bencode_decode(raw) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let .Some(s) = dec.info_start else {
+        assert false
+        return
+    }
+    let .Some(e) = dec.info_end else {
+        assert false
+        return
+    }
+    let raw_bytes: [u8] = raw
+    let info_slice: str = std.text.from_utf8_slice(raw_bytes[s..e]) catch {
+        std.Malformed { .. } => {
+            assert false
+            return
+        }
+    }
+    assert info_slice == "d6:lengthi1234e4:name4:teste"
+    let .Some(ann) = dec.value.dict_get("announce") else {
+        assert false
+        return
+    }
+    assert ann.as_str() == .Some("http://ex/a.php")
+}

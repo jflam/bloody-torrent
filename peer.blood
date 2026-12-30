@@ -1,0 +1,251 @@
+namespace bloody_torrent
+
+priv const BT_BLOCK_LEN: u64 = 16_384u64
+priv const BT_PIPELINE_DEPTH: u64 = 8u64
+priv const BT_MAX_MSG_LEN: u64 = 2_097_152u64
+
+priv fn read_u32_be(b: [u8], off: u64) -> u32 {
+    ((b[off].to_u32()) << 24u32) |
+    ((b[off + 1u64].to_u32()) << 16u32) |
+    ((b[off + 2u64].to_u32()) << 8u32) |
+    b[off + 3u64].to_u32()
+}
+
+priv fn recv_exact(fd: std.os.Fd, len: u64, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    buf.clear()
+    let got: u64 = 0u64
+    while got < len {
+        let want: u64 = len - got
+        let chunk: std.bytes.Bytes = with_timeout(std.time.seconds(15i64)) {
+            let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+            let _ = std.sys.Net.recv_upto(fd, mut tmp, want)?
+            tmp
+        } catch {
+            std.sys.IoError { .. } => return false,
+            std.tasks.Timeout { .. } => return false,
+        }
+        if chunk.len() == 0u64 {
+            return false
+        }
+        buf.push_bytes(chunk.view_of())
+        got += chunk.len()
+    }
+    true
+}
+
+priv fn send_interested(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let msg: [u8; 5] = [0u8, 0u8, 0u8, 1u8, 2u8]
+    std.sys.Net.send(fd, msg) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn send_request(fd: std.os.Fd, piece_idx: u64, begin: u64, length: u64) -> bool needs { std.sys.Net } {
+    let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(17u64)
+    msg.push_u32_be(13u32)
+    msg.push_byte(6u8)
+    msg.push_u32_be(piece_idx.to_u32())
+    msg.push_u32_be(begin.to_u32())
+    msg.push_u32_be(length.to_u32())
+    std.sys.Net.send(fd, msg.view_of()) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// Runs a BitTorrent BEP 3 peer worker loop against one remote peer.
+/// Downloads verified pieces until the swarm completes or the peer disconnects.
+pub fn run_bt_peer(
+    peer: PeerAddr,
+    meta: TorrentMeta,
+    peer_id: [u8; 20],
+    sched: std.sync.Mutex<Scheduler>,
+    storage: std.sync.Mutex<TorrentStorage>,
+) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
+    let addr: std.sys.SocketAddr = peer.to_socket_addr()
+    let fd: std.os.Fd = std.sys.Net.connect(addr, std.sys.poll_timespec(.Some(5_000_000_000u64))) catch { std.sys.IoError { .. } => return }
+    run_bt_peer_conn(fd, meta, peer_id, sched, storage)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn run_bt_peer_conn(
+    fd: std.os.Fd,
+    meta: TorrentMeta,
+    peer_id: [u8; 20],
+    sched: std.sync.Mutex<Scheduler>,
+    storage: std.sync.Mutex<TorrentStorage>,
+) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
+
+    // 68-byte BitTorrent handshake: \x13BitTorrent protocol + 8 reserved + info_hash + peer_id.
+    let hs: std.bytes.Bytes = std.bytes.Bytes.with_capacity(68u64)
+    hs.push_byte(19u8)
+    hs.push_str("BitTorrent protocol")
+    for _ in 0..8 {
+        hs.push_byte(0u8)
+    }
+    hs.push_bytes(meta.info_hash)
+    hs.push_bytes(peer_id)
+
+    std.sys.Net.send(fd, hs.view_of()) catch { std.sys.IoError { .. } => return }
+
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+    if !recv_exact(fd, 68u64, mut rx) {
+        return
+    }
+    let rx_view: [u8] = rx.view_of()
+    if rx_view[0] != 19u8 {
+        return
+    }
+    // Verify info_hash matches bytes [28..48].
+    for i in 0..20 {
+        if rx_view[28u64 + i] != meta.info_hash[i] {
+            return
+        }
+    }
+
+    sched.with { mut s => s.peer_connected() }
+    defer sched.with { mut s => s.peer_disconnected() }
+
+    if !send_interested(fd) {
+        return
+    }
+
+    let num_pieces: u64 = meta.num_pieces()
+    let peer_has: Vec<bool> = Vec.filled<bool>(num_pieces, false)
+    let choked: bool = true
+
+    let cur_piece: Option<u64> = .None
+    let piece_buf: Vec<u8> = []
+    let piece_len: u64 = 0u64
+    let next_req_off: u64 = 0u64
+    let in_flight_blocks: u64 = 0u64
+    let received_bytes: u64 = 0u64
+
+    defer {
+        if cur_piece is .Some(pidx) {
+            sched.with { mut s => s.release_piece(pidx) }
+        }
+    }
+
+    let len_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+
+    while true {
+        let done: bool = sched.with { s => s.is_complete() }
+        if done {
+            return
+        }
+
+        // If unchoked, claim a piece and fill the request pipeline.
+        if !choked {
+            if cur_piece is .None {
+                let claimed: Option<u64> = sched.with { mut s => s.claim_for_peer(peer_has) }
+                if claimed is .Some(pidx) {
+                    cur_piece = .Some(pidx)
+                    piece_len = meta.piece_size(pidx)
+                    piece_buf = Vec.filled<u8>(piece_len, 0u8)
+                    next_req_off = 0u64
+                    in_flight_blocks = 0u64
+                    received_bytes = 0u64
+                }
+            }
+            if cur_piece is .Some(pidx) {
+                while in_flight_blocks < BT_PIPELINE_DEPTH && next_req_off < piece_len {
+                    let rem: u64 = piece_len - next_req_off
+                    let blk: u64 = if rem < BT_BLOCK_LEN { rem } else { BT_BLOCK_LEN }
+                    if !send_request(fd, pidx, next_req_off, blk) {
+                        return
+                    }
+                    next_req_off += blk
+                    in_flight_blocks += 1u64
+                }
+            }
+        }
+
+        // Read next framed peer message.
+        if !recv_exact(fd, 4u64, mut len_buf) {
+            return
+        }
+        let msg_len: u64 = read_u32_be(len_buf.view_of(), 0u64).to_u64()
+        if msg_len == 0u64 {
+            continue // keep-alive
+        }
+        if msg_len > BT_MAX_MSG_LEN {
+            return
+        }
+        if !recv_exact(fd, msg_len, mut rx) {
+            return
+        }
+        let payload: [u8] = rx.view_of()
+        let msg_id: u8 = payload[0]
+
+        if msg_id == 0u8 {
+            // Choke
+            choked = true
+            if cur_piece is .Some(pidx) {
+                sched.with { mut s => s.release_piece(pidx) }
+                cur_piece = .None
+                in_flight_blocks = 0u64
+            }
+        } else if msg_id == 1u8 {
+            // Unchoke
+            choked = false
+        } else if msg_id == 4u8 && msg_len == 5u64 {
+            // Have
+            let idx: u64 = read_u32_be(payload, 1u64).to_u64()
+            if idx < num_pieces {
+                peer_has[idx] = true
+            }
+        } else if msg_id == 5u8 {
+            // Bitfield
+            let bf_len: u64 = msg_len - 1u64
+            for byte_i in 0..bf_len {
+                let b: u8 = payload[1u64 + byte_i]
+                for bit in 0..8 {
+                    let pidx: u64 = byte_i * 8u64 + bit
+                    if pidx < num_pieces {
+                        let mask: u8 = (128u8 >> bit.to_u8())
+                        if (b & mask) != 0u8 {
+                            peer_has[pidx] = true
+                        }
+                    }
+                }
+            }
+        } else if msg_id == 7u8 && msg_len >= 9u64 {
+            // Piece block
+            let idx: u64 = read_u32_be(payload, 1u64).to_u64()
+            let begin: u64 = read_u32_be(payload, 5u64).to_u64()
+            let blk_len: u64 = msg_len - 9u64
+            if cur_piece is .Some(pidx) {
+                if idx == pidx && begin + blk_len <= piece_len {
+                    for k in 0..blk_len {
+                        piece_buf[begin + k] = payload[9u64 + k]
+                    }
+                    received_bytes += blk_len
+                    if in_flight_blocks > 0u64 {
+                        in_flight_blocks -= 1u64
+                    }
+                    if received_bytes >= piece_len {
+                        let digest: [u8; 20] = sha1(piece_buf)
+                        if hash_eq(digest, meta.piece_hashes[pidx]) {
+                            let ok_write: bool = storage.with { st =>
+                                try {
+                                    st.write_piece(meta, pidx, piece_buf)?
+                                    true
+                                } catch { std.sys.IoError { .. } => false }
+                            }
+                            if ok_write {
+                                sched.with { mut s => s.mark_done(pidx, true) }
+                            } else {
+                                sched.with { mut s => s.release_piece(pidx) }
+                            }
+                        } else {
+                            sched.with { mut s =>
+                                s.record_hash_failure()
+                                s.release_piece(pidx)
+                            }
+                        }
+                        cur_piece = .None
+                        in_flight_blocks = 0u64
+                    }
+                }
+            }
+        }
+    }
+}

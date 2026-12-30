@@ -1,0 +1,264 @@
+namespace bloody_torrent
+
+pub struct DownloadConfig {
+    pub output_dir: str,
+    pub webseed_workers: u64 = 12u64,
+    pub webseed_batch: u64 = 4u64,
+    pub max_bt_peers: u64 = 24u64,
+    pub enable_bt: bool = true,
+    pub enable_webseed: bool = true,
+}
+
+pub struct DownloadSummary {
+    pub total_pieces: u64,
+    pub completed_pieces: u64,
+    pub total_bytes: u64,
+    pub session_bytes: u64,
+    pub bt_bytes: u64,
+    pub webseed_bytes: u64,
+    pub hash_failures: u64,
+    pub elapsed_ms: u64,
+    pub complete: bool,
+}
+
+priv fn make_peer_id() -> [u8; 20] {
+    // Standard Azureus-style peer_id: -BT0100-<12 pseudo-random ascii digits>
+    let pid: [u8; 20] = [0u8; 20]
+    let prefix: [u8] = "-BT0100-"
+    for i in 0..8 {
+        pid[i] = prefix[i]
+    }
+    let seed: u64 = std.perf.now_ns()
+    for i in 8..20 {
+        seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let d: u8 = ((seed >> 33u64) % 10u64).to_u8()
+        pid[i] = '0' + d
+    }
+    pid
+}
+
+priv fn fmt_mib_tenths(bytes: u64) -> str {
+    let tenths: u64 = (bytes * 10u64) / 1_048_576u64
+    let whole: u64 = tenths / 10u64
+    let frac: u64 = tenths % 10u64
+    "$whole.$frac"
+}
+
+priv fn fmt_pct_tenths(done: u64, total: u64) -> str {
+    if total == 0u64 {
+        return "100.0"
+    }
+    let tenths: u64 = (done * 1000u64) / total
+    let whole: u64 = tenths / 10u64
+    let frac: u64 = tenths % 10u64
+    "$whole.$frac"
+}
+
+priv fn fmt_bar(done: u64, total: u64, width: u64) -> str {
+    let filled: u64 = if total == 0u64 { width } else { (done * width) / total }
+    let b: str = ""
+    b.push_byte('[')
+    for i in 0..width {
+        if i < filled {
+            b.push_byte('#')
+        } else {
+            b.push_byte('-')
+        }
+    }
+    b.push_byte(']')
+    b
+}
+
+priv fn fmt_eta(rem_bytes: u64, bytes_per_sec: u64) -> str {
+    if rem_bytes == 0u64 {
+        return "0s"
+    }
+    if bytes_per_sec == 0u64 {
+        return "--"
+    }
+    let secs: u64 = rem_bytes / bytes_per_sec
+    if secs < 60u64 {
+        "${secs}s"
+    } else {
+        let m: u64 = secs / 60u64
+        let s: u64 = secs % 60u64
+        "${m}m${s}s"
+    }
+}
+
+priv fn print_progress_line(snap: ProgressSnapshot, start_ns: u64) needs { std.sys.Stdio } {
+    let now_ns: u64 = std.perf.now_ns()
+    let elapsed_ns: u64 = if now_ns > start_ns { now_ns - start_ns } else { 1u64 }
+    let elapsed_ms: u64 = if elapsed_ns / 1_000_000u64 == 0u64 { 1u64 } else { elapsed_ns / 1_000_000u64 }
+    let bps: u64 = (snap.session_bytes * 1000u64) / elapsed_ms
+    let rem: u64 = if snap.total_bytes > snap.completed_bytes { snap.total_bytes - snap.completed_bytes } else { 0u64 }
+
+    let bar: str = fmt_bar(snap.completed_pieces, snap.total_pieces, 24u64)
+    let pct: str = fmt_pct_tenths(snap.completed_bytes, snap.total_bytes)
+    let done_mib: str = fmt_mib_tenths(snap.completed_bytes)
+    let tot_mib: str = fmt_mib_tenths(snap.total_bytes)
+    let speed_mib: str = fmt_mib_tenths(bps)
+    let eta: str = fmt_eta(rem, bps)
+
+    let line: str = "$bar ${pct}% | $done_mib/$tot_mib MiB | ${snap.completed_pieces}/${snap.total_pieces} pcs | $speed_mib MiB/s | peers:${snap.active_peers} web:${snap.active_webseeds} | ETA $eta\n"
+    std.sys.Stdio.write_out(line) catch {
+        err => std.sys.Stdio.eprintln("stdout error: ${std.text.show(err)}")
+    }
+}
+
+/// Runs the full concurrent BitTorrent + BEP 19 Webseed download engine.
+pub fn download_torrent(meta: TorrentMeta, cfg: DownloadConfig) -> DownloadSummary
+    needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let start_ns: u64 = std.perf.now_ns()
+    let storage: TorrentStorage = TorrentStorage.open(cfg.output_dir, meta)?
+
+    std.sys.Stdio.write_out("Checking existing files in ${cfg.output_dir}...\n") catch {
+        err => {
+            storage.close()
+            fail err
+        }
+    }
+    let (have, done_pcs, done_bytes): (Vec<bool>, u64, u64) = storage.verify_existing(meta) catch {
+        err => {
+            storage.close()
+            fail err
+        }
+    }
+    let total_pcs: u64 = meta.num_pieces()
+    if done_pcs > 0u64 {
+        let mib: str = fmt_mib_tenths(done_bytes)
+        std.sys.Stdio.write_out("Resume: $done_pcs/$total_pcs pieces ($mib MiB) already verified.\n") catch {
+            err => {
+                storage.close()
+                fail err
+            }
+        }
+    }
+
+    if done_pcs >= total_pcs {
+        storage.finalize_sizes(meta) catch {
+            err => {
+                storage.close()
+                fail err
+            }
+        }
+        storage.close()
+        let elapsed_ms: u64 = (std.perf.now_ns() - start_ns) / 1_000_000u64
+        return DownloadSummary {
+            total_pieces: total_pcs,
+            completed_pieces: done_pcs,
+            total_bytes: meta.total_length,
+            session_bytes: 0u64,
+            bt_bytes: 0u64,
+            webseed_bytes: 0u64,
+            hash_failures: 0u64,
+            elapsed_ms: elapsed_ms,
+            complete: true,
+        }
+    }
+
+    let peer_id: [u8; 20] = make_peer_id()
+    let peers: Vec<PeerAddr> = []
+    if cfg.enable_bt && !meta.trackers.is_empty() {
+        std.sys.Stdio.write_out("Announcing to ${meta.trackers.len()} tracker(s)...\n") catch {
+            err => {
+                storage.close()
+                fail err
+            }
+        }
+        let left: u64 = meta.total_length - done_bytes
+        peers = announce_http_trackers(meta, peer_id, done_bytes, left)
+        std.sys.Stdio.write_out("Trackers returned ${peers.len()} peer(s).\n") catch {
+            err => {
+                storage.close()
+                fail err
+            }
+        }
+    }
+
+    let sched: std.sync.Mutex<Scheduler> = std.sync.Mutex.new<Scheduler>(Scheduler.new(meta, have))
+    let storage_mu: std.sync.Mutex<TorrentStorage> = std.sync.Mutex.new<TorrentStorage>(move storage)
+
+    let dl_start_ns: u64 = std.perf.now_ns()
+    let ws_count: u64 = if cfg.enable_webseed && !meta.webseeds.is_empty() { cfg.webseed_workers } else { 0u64 }
+    let bt_count: u64 = if cfg.enable_bt {
+        if peers.len() < cfg.max_bt_peers { peers.len() } else { cfg.max_bt_peers }
+    } else {
+        0u64
+    }
+
+    if ws_count == 0u64 && bt_count == 0u64 {
+        std.sys.Stdio.write_out("No peers or webseeds available to download from.\n") catch {
+            err => std.sys.Stdio.eprintln("stdout error: ${std.text.show(err)}")
+        }
+    } else {
+        std.sys.Stdio.write_out("Starting download: $bt_count BT peer worker(s), $ws_count BEP-19 webseed worker(s) (batch=${cfg.webseed_batch} pcs)...\n") catch {
+            err => std.sys.Stdio.eprintln("stdout error: ${std.text.show(err)}")
+        }
+        let stop_reporter: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+        scope {
+            let rep = fork {
+                while !stop_reporter.load(std.sync.Ordering.Acquire) {
+                    std.tasks.sleep(std.time.millis(1000i64)) catch { std.tasks.Cancelled { .. } => break }
+                    let snap: ProgressSnapshot = sched.with { s => s.snapshot() }
+                    print_progress_line(snap, dl_start_ns)
+                    if snap.complete {
+                        break
+                    }
+                }
+            }
+
+            scope {
+                let bt_job = fork {
+                    if bt_count > 0u64 {
+                        std.tasks.for_n_unordered(bt_count, bt_count, { i =>
+                            run_bt_peer(peers[i], meta, peer_id, sched, storage_mu)
+                        })
+                    }
+                }
+                let ws_job = fork {
+                    if ws_count > 0u64 {
+                        std.tasks.for_n_unordered(ws_count, ws_count, { w =>
+                            run_webseed_worker(w, meta, cfg.webseed_batch, sched, storage_mu)
+                        })
+                    }
+                }
+                std.tasks.Task.join_ok(move bt_job)
+                std.tasks.Task.join_ok(move ws_job)
+            }
+
+            stop_reporter.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move rep)
+        }
+    }
+
+    let final_snap: ProgressSnapshot = sched.with { s => s.snapshot() }
+    let _ = std.sync.Mutex.into_inner<Scheduler>(move sched)
+    let final_storage: TorrentStorage = std.sync.Mutex.into_inner<TorrentStorage>(move storage_mu)
+    print_progress_line(final_snap, dl_start_ns)
+    if final_snap.complete {
+        final_storage.finalize_sizes(meta) catch {
+            err => {
+                final_storage.close()
+                fail err
+            }
+        }
+    }
+    final_storage.close()
+
+    let elapsed_ms: u64 = (std.perf.now_ns() - start_ns) / 1_000_000u64
+    DownloadSummary {
+        total_pieces: final_snap.total_pieces,
+        completed_pieces: final_snap.completed_pieces,
+        total_bytes: final_snap.total_bytes,
+        session_bytes: final_snap.session_bytes,
+        bt_bytes: final_snap.bt_bytes,
+        webseed_bytes: final_snap.webseed_bytes,
+        hash_failures: final_snap.hash_failures,
+        elapsed_ms: elapsed_ms,
+        complete: final_snap.complete,
+    }
+}

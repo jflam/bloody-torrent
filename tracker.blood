@@ -1,0 +1,151 @@
+namespace bloody_torrent
+
+@derive(Copy, std.Eq)
+pub struct PeerAddr {
+    pub ip: [u8; 4],
+    pub port: u16,
+}
+
+pub fn PeerAddr.to_socket_addr(p: PeerAddr) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr.from_octets(p.ip),
+        port: p.port,
+    }
+}
+
+pub fn PeerAddr.text(p: PeerAddr) -> str {
+    let ip_s: str = std.sys.Ipv4Addr.from_octets(p.ip).text()
+    "$ip_s:${p.port}"
+}
+
+priv fn is_unreserved_url_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') ||
+    (b >= 'a' && b <= 'z') ||
+    (b >= '0' && b <= '9') ||
+    b == '-' || b == '_' || b == '.' || b == '~'
+}
+
+pub fn percent_encode_bytes(data: [u8]) -> str {
+    let hex: [u8] = "0123456789ABCDEF"
+    let out: str = ""
+    for i in 0..data.len {
+        let b: u8 = data[i]
+        if is_unreserved_url_byte(b) {
+            out.push_byte(b & 127u8)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(b >> 4u8).to_u64() & 0xFu64] & 127u8)
+            out.push_byte(hex[b.to_u64() & 0xFu64] & 127u8)
+        }
+    }
+    out
+}
+
+pub fn build_announce_url(tracker_url: str, info_hash: [u8; 20], peer_id: [u8; 20], port: u16, downloaded: u64, left: u64) -> str {
+    let sep: str = if tracker_url.contains("?") { "&" } else { "?" }
+    let ih: str = percent_encode_bytes(info_hash)
+    let pid: str = percent_encode_bytes(peer_id)
+    "$tracker_url${sep}info_hash=$ih&peer_id=$pid&port=$port&uploaded=0&downloaded=$downloaded&left=$left&compact=1&numwant=50&event=started"
+}
+
+priv fn push_unique_peer(mut peers: Vec<PeerAddr>, p: PeerAddr) {
+    if p.port == 0u16 {
+        return
+    }
+    for i in 0..peers.len() {
+        if peers[i] == p {
+            return
+        }
+    }
+    peers.push(p)
+}
+
+pub fn parse_tracker_peers(body: [u8]) -> Vec<PeerAddr> {
+    let peers: Vec<PeerAddr> = []
+    let .Some(dec) = (try bencode_decode_prefix(body)).ok() else { return peers }
+    let .Some(peers_val) = dec.value.dict_get("peers") else { return peers }
+
+    // BEP 23 compact format: 6 bytes per IPv4 peer (4-byte IP + 2-byte BE port).
+    if peers_val.as_bytes() is .Some(raw) {
+        let count: u64 = raw.len / 6u64
+        for i in 0..count {
+            let base: u64 = i * 6u64
+            let ip: [u8; 4] = [raw[base], raw[base + 1u64], raw[base + 2u64], raw[base + 3u64]]
+            let port: u16 = ((raw[base + 4u64].to_u16()) << 8u16) | raw[base + 5u64].to_u16()
+            push_unique_peer(mut peers, PeerAddr { ip: ip, port: port })
+        }
+        return peers
+    }
+
+    // BEP 3 dictionary list format: [{ ip: "1.2.3.4", port: 6881 }, ...]
+    if peers_val.as_list() is .Some(list) {
+        for i in 0..list.len {
+            let item: view BValue = list[i]
+            let .Some(ip_val) = item.dict_get("ip") else { continue }
+            let .Some(port_val) = item.dict_get("port") else { continue }
+            let .Some(ip_str) = ip_val.as_str() else { continue }
+            let .Some(port_i64) = port_val.as_int() else { continue }
+            if port_i64 <= 0i64 || port_i64 > 65535i64 {
+                continue
+            }
+            let ipv4: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(ip_str) catch { std.Malformed { .. } => continue }
+            push_unique_peer(mut peers, PeerAddr { ip: ipv4.octets(), port: port_i64.to_u16() })
+        }
+    }
+
+    peers
+}
+
+pub fn announce_http_trackers(meta: TorrentMeta, peer_id: [u8; 20], downloaded: u64, left: u64) -> Vec<PeerAddr> needs { http.Client } {
+    let all_peers: Vec<PeerAddr> = []
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: 5_000u64,
+        headers_ms: 8_000u64,
+        total_ms: 10_000u64,
+        idle_ms: 5_000u64,
+    }
+    for i in 0..meta.trackers.len() {
+        let tr: str = meta.trackers[i].clone()
+        if !tr.starts_with("http://") && !tr.starts_with("https://") {
+            continue
+        }
+        let url: str = build_announce_url(tr, meta.info_hash, peer_id, 6881u16, downloaded, left)
+        let req0: http.ClientRequest = http.ClientRequest.get(url)
+        let .Some(req1) = (try http.ClientRequest.with_header(move req0, "User-Agent", "BloodyTorrent/0.1")).ok() else { continue }
+        let req2: http.ClientRequest = http.ClientRequest.with_timeout(move req1, timeout)
+        let req3: http.ClientRequest = http.ClientRequest.with_max_response_bytes(move req2, 1_048_576u64)
+        let .Some(resp) = (try http.Client.execute(req3)).ok() else { continue }
+        if resp.status >= 200u16 && resp.status < 300u16 {
+            let found: Vec<PeerAddr> = parse_tracker_peers(resp.body)
+            for j in 0..found.len() {
+                push_unique_peer(mut all_peers, found[j])
+            }
+        }
+    }
+    all_peers
+}
+
+test "parse compact tracker peers" {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_str("d8:intervali1800e5:peers12:")
+    // Peer 1: 127.0.0.1:6881 (0x1AE1)
+    raw.push_byte(127u8)
+    raw.push_byte(0u8)
+    raw.push_byte(0u8)
+    raw.push_byte(1u8)
+    raw.push_byte(0x1Au8)
+    raw.push_byte(0xE1u8)
+    // Peer 2: 10.20.30.40:51413 (0xC8D5)
+    raw.push_byte(10u8)
+    raw.push_byte(20u8)
+    raw.push_byte(30u8)
+    raw.push_byte(40u8)
+    raw.push_byte(0xC8u8)
+    raw.push_byte(0xD5u8)
+    raw.push_str("e")
+
+    let peers: Vec<PeerAddr> = parse_tracker_peers(raw.view_of())
+    assert peers.len() == 2u64
+    assert peers[0].port == 6881u16
+    assert peers[1].ip[0] == 10u8 && peers[1].port == 51413u16
+}

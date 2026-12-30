@@ -1,0 +1,217 @@
+namespace bloody_torrent
+
+/// URL-encodes a single path component for BEP 19 GetRight webseed URLs.
+pub fn url_encode_segment(seg: str) -> str {
+    let raw: [u8] = seg
+    percent_encode_bytes(raw)
+}
+
+/// Builds the BEP 19 GetRight URL for a specific file entry given a `url-list` base URL.
+pub fn build_webseed_file_url(base_url: str, meta: TorrentMeta, file_idx: u64) -> str {
+    let entry: view FileEntry = meta.files[file_idx]
+    let ends_slash: bool = base_url.ends_with("/")
+
+    if !meta.is_multi_file {
+        if ends_slash {
+            let enc: str = url_encode_segment(meta.name)
+            "$base_url$enc"
+        } else {
+            base_url.clone()
+        }
+    } else {
+        let out: str = base_url.clone()
+        if !ends_slash {
+            out.push_byte('/')
+        }
+        out.push(url_encode_segment(meta.name))
+        for i in 0..entry.path_parts.len() {
+            out.push_byte('/')
+            out.push(url_encode_segment(entry.path_parts[i]))
+        }
+        out
+    }
+}
+
+priv fn fetch_http_range(url: str, start: u64, len: u64) -> Option<Vec<u8>> needs { http.Client } {
+    if len == 0u64 {
+        return .Some([])
+    }
+    let end: u64 = start + len - 1u64
+    let range_hdr: str = "bytes=$start-$end"
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: 10_000u64,
+        headers_ms: 30_000u64,
+        total_ms: 120_000u64,
+        idle_ms: 20_000u64,
+    }
+    let req0: http.ClientRequest = http.ClientRequest.get(url)
+    let .Some(req1) = (try http.ClientRequest.with_header(move req0, "Range", range_hdr)).ok() else { return .None }
+    let .Some(req2) = (try http.ClientRequest.with_header(move req1, "User-Agent", "BloodyTorrent/0.1")).ok() else { return .None }
+    let req3: http.ClientRequest = http.ClientRequest.with_timeout(move req2, timeout)
+    let max_body: u64 = if len + 65_536u64 > 16_777_216u64 { len + 65_536u64 } else { 16_777_216u64 }
+    let req4: http.ClientRequest = http.ClientRequest.with_max_response_bytes(move req3, max_body)
+
+    let .Some(resp) = (try http.Client.execute(req4)).ok() else { return .None }
+    if resp.status == 206u16 {
+        if resp.body.len() == len {
+            return .Some(move resp.body)
+        }
+        return .None
+    }
+    if resp.status == 200u16 {
+        // Some servers ignore Range on tiny files and return the full file.
+        if start + len <= resp.body.len() {
+            let sub: Vec<u8> = Vec.with_capacity<u8>(len)
+            for i in 0..len {
+                sub.push(resp.body[start + i])
+            }
+            return .Some(move sub)
+        }
+        return .None
+    }
+    .None
+}
+
+/// Downloads a single piece (possibly spanning multiple files) from a webseed URL.
+priv fn fetch_piece_from_webseed(base_url: str, meta: TorrentMeta, piece_idx: u64) -> Option<Vec<u8>> needs { http.Client } {
+    let plen: u64 = meta.piece_size(piece_idx)
+    let slices: Vec<FileSlice> = meta.piece_slices(piece_idx)
+    if slices.len() == 1u64 {
+        let s: FileSlice = slices[0]
+        let url: str = build_webseed_file_url(base_url, meta, s.file_idx)
+        return fetch_http_range(url, s.file_offset, s.len)
+    }
+
+    let piece_data: Vec<u8> = Vec.filled<u8>(plen, 0u8)
+    for i in 0..slices.len() {
+        let s: FileSlice = slices[i]
+        let url: str = build_webseed_file_url(base_url, meta, s.file_idx)
+        let .Some(chunk) = fetch_http_range(url, s.file_offset, s.len) else { return .None }
+        for k in 0..s.len {
+            piece_data[s.piece_offset + k] = chunk[k]
+        }
+    }
+    .Some(move piece_data)
+}
+
+/// Downloads a contiguous batch of pieces inside a single file with ONE HTTP Range request.
+priv fn fetch_contiguous_batch(base_url: str, meta: TorrentMeta, batch: [u64]) -> Option<Vec<u8>> needs { http.Client } {
+    if batch.len == 0u64 {
+        return .Some([])
+    }
+    if batch.len == 1u64 {
+        return fetch_piece_from_webseed(base_url, meta, batch[0])
+    }
+    let first_idx: u64 = batch[0]
+    let .Some((fidx, start_off)) = meta.piece_single_file(first_idx) else {
+        return fetch_piece_from_webseed(base_url, meta, first_idx)
+    }
+    let total_len: u64 = 0u64
+    for i in 0..batch.len {
+        total_len += meta.piece_size(batch[i])
+    }
+    let url: str = build_webseed_file_url(base_url, meta, fidx)
+    fetch_http_range(url, start_off, total_len)
+}
+
+/// Runs one concurrent BEP 19 webseed worker, claiming contiguous piece batches,
+/// verifying each 512 KiB piece's SHA-1 independently, and rotating across mirrors on failure.
+pub fn run_webseed_worker(
+    worker_id: u64,
+    meta: TorrentMeta,
+    batch_pieces: u64,
+    sched: std.sync.Mutex<Scheduler>,
+    storage: std.sync.Mutex<TorrentStorage>,
+) needs { http.Client, std.sys.Fs, std.tasks.Tasks } {
+    let num_seeds: u64 = meta.webseeds.len()
+    if num_seeds == 0u64 {
+        return
+    }
+
+    sched.with { mut s => s.webseed_started() }
+    defer sched.with { mut s => s.webseed_stopped() }
+
+    let mirror_idx: u64 = worker_id % num_seeds
+    let consecutive_err: u64 = 0u64
+
+    while true {
+        let batch: Vec<u64> = sched.with { mut s => s.claim_batch_for_webseed(batch_pieces) }
+        if batch.is_empty() {
+            let done: bool = sched.with { s => s.is_complete() }
+            if done {
+                return
+            }
+            // Wait briefly for in-flight pieces (in case another worker fails and releases one).
+            std.tasks.sleep(std.time.millis(150i64)) catch { std.tasks.Cancelled { .. } => return }
+            continue
+        }
+
+        let base_url: str = meta.webseeds[mirror_idx].clone()
+        let fetched: Option<Vec<u8>> = fetch_contiguous_batch(base_url, meta, batch)
+
+        if fetched is .Some(data) {
+            consecutive_err = 0u64
+            let off: u64 = 0u64
+            for i in 0..batch.len() {
+                let pidx: u64 = batch[i]
+                let psz: u64 = meta.piece_size(pidx)
+                if off + psz <= data.len() {
+                    let slice: [u8] = data.view_of()[off..off + psz]
+                    let digest: [u8; 20] = sha1(slice)
+                    if hash_eq(digest, meta.piece_hashes[pidx]) {
+                        let wrote: bool = storage.with { st =>
+                            try {
+                                st.write_piece(meta, pidx, slice)?
+                                true
+                            } catch { std.sys.IoError { .. } => false }
+                        }
+                        if wrote {
+                            sched.with { mut s => s.mark_done(pidx, false) }
+                        } else {
+                            sched.with { mut s => s.release_piece(pidx) }
+                        }
+                    } else {
+                        sched.with { mut s =>
+                            s.record_hash_failure()
+                            s.release_piece(pidx)
+                        }
+                    }
+                } else {
+                    sched.with { mut s => s.release_piece(pidx) }
+                }
+                off += psz
+            }
+        } else {
+            // Release batch back to scheduler, rotate mirror, and back off slightly.
+            sched.with { mut s =>
+                for i in 0..batch.len() {
+                    s.release_piece(batch[i])
+                }
+            }
+            mirror_idx = (mirror_idx + 1u64) % num_seeds
+            consecutive_err += 1u64
+            let wait_ms: i64 = if consecutive_err >= 5u64 { 2000i64 } else { (consecutive_err * 300u64).to_i64() }
+            std.tasks.sleep(std.time.millis(wait_ms)) catch { std.tasks.Cancelled { .. } => return }
+        }
+    }
+}
+
+test "webseed URL formatting for Archive.org multi-file torrent" {
+    let fake: [u8; 20] = [0u8; 20]
+    let meta: TorrentMeta = TorrentMeta {
+        info_hash: fake,
+        info_hash_hex: hex_encode(fake),
+        name: "ibm-os2-v2.x-windows-3.1-source-code",
+        piece_length: 524_288u64,
+        total_length: 100u64,
+        piece_hashes: [fake],
+        files: [
+            FileEntry { path_parts: ["Win31.scram"], rel_path: "Win31.scram", length: 100u64, offset: 0u64 },
+        ],
+        is_multi_file: true,
+        trackers: [],
+        webseeds: ["http://ia600803.us.archive.org/27/items/"],
+    }
+    let u: str = build_webseed_file_url("http://ia600803.us.archive.org/27/items/", meta, 0u64)
+    assert u == "http://ia600803.us.archive.org/27/items/ibm-os2-v2.x-windows-3.1-source-code/Win31.scram"
+}

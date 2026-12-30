@@ -1,0 +1,232 @@
+namespace bloody_torrent
+
+@derive(Copy, std.Eq)
+pub enum PieceState {
+    Pending,
+    InFlight,
+    Done,
+}
+
+pub struct ProgressSnapshot {
+    pub completed_pieces: u64,
+    pub total_pieces: u64,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+    pub session_bytes: u64,
+    pub bt_bytes: u64,
+    pub webseed_bytes: u64,
+    pub in_flight_pieces: u64,
+    pub active_peers: u64,
+    pub active_webseeds: u64,
+    pub hash_failures: u64,
+    pub complete: bool,
+}
+
+pub struct Scheduler {
+    states: Vec<PieceState>,
+    piece_sizes: Vec<u64>,
+    piece_single_file: Vec<Option<u64>>,
+    next_scan: u64,
+    total_pieces: u64,
+    completed_pieces: u64,
+    in_flight_pieces: u64,
+    total_bytes: u64,
+    completed_bytes: u64,
+    session_bytes: u64,
+    bt_bytes: u64,
+    webseed_bytes: u64,
+    active_peers: u64,
+    active_webseeds: u64,
+    hash_failures: u64,
+}
+
+pub fn Scheduler.new(meta: TorrentMeta, already_have: [bool]) -> Scheduler {
+    let n: u64 = meta.num_pieces()
+    let states: Vec<PieceState> = Vec.with_capacity<PieceState>(n)
+    let piece_sizes: Vec<u64> = Vec.with_capacity<u64>(n)
+    let piece_single_file: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let completed_pieces: u64 = 0u64
+    let completed_bytes: u64 = 0u64
+
+    for i in 0..n {
+        let psz: u64 = meta.piece_size(i)
+        piece_sizes.push(psz)
+        let sf: Option<u64> = match meta.piece_single_file(i) {
+            .Some((fidx, _)) => .Some(fidx),
+            .None => .None,
+        }
+        piece_single_file.push(sf)
+        if i < already_have.len && already_have[i] {
+            states.push(.Done)
+            completed_pieces += 1u64
+            completed_bytes += psz
+        } else {
+            states.push(.Pending)
+        }
+    }
+
+    Scheduler {
+        states: move states,
+        piece_sizes: move piece_sizes,
+        piece_single_file: move piece_single_file,
+        next_scan: 0u64,
+        total_pieces: n,
+        completed_pieces: completed_pieces,
+        in_flight_pieces: 0u64,
+        total_bytes: meta.total_length,
+        completed_bytes: completed_bytes,
+        session_bytes: 0u64,
+        bt_bytes: 0u64,
+        webseed_bytes: 0u64,
+        active_peers: 0u64,
+        active_webseeds: 0u64,
+        hash_failures: 0u64,
+    }
+}
+
+pub fn Scheduler.is_complete(s: Scheduler) -> bool {
+    s.completed_pieces >= s.total_pieces
+}
+
+pub fn Scheduler.snapshot(s: Scheduler) -> ProgressSnapshot {
+    ProgressSnapshot {
+        completed_pieces: s.completed_pieces,
+        total_pieces: s.total_pieces,
+        completed_bytes: s.completed_bytes,
+        total_bytes: s.total_bytes,
+        session_bytes: s.session_bytes,
+        bt_bytes: s.bt_bytes,
+        webseed_bytes: s.webseed_bytes,
+        in_flight_pieces: s.in_flight_pieces,
+        active_peers: s.active_peers,
+        active_webseeds: s.active_webseeds,
+        hash_failures: s.hash_failures,
+        complete: s.completed_pieces >= s.total_pieces,
+    }
+}
+
+pub fn Scheduler.peer_connected(mut s: Scheduler) {
+    s.active_peers += 1u64
+}
+
+pub fn Scheduler.peer_disconnected(mut s: Scheduler) {
+    if s.active_peers > 0u64 {
+        s.active_peers -= 1u64
+    }
+}
+
+pub fn Scheduler.webseed_started(mut s: Scheduler) {
+    s.active_webseeds += 1u64
+}
+
+pub fn Scheduler.webseed_stopped(mut s: Scheduler) {
+    if s.active_webseeds > 0u64 {
+        s.active_webseeds -= 1u64
+    }
+}
+
+/// Claims one pending piece that a BitTorrent peer has.
+pub fn Scheduler.claim_for_peer(mut s: Scheduler, peer_has: [bool]) -> Option<u64> {
+    let n: u64 = s.total_pieces
+    if n == 0u64 || s.completed_pieces >= n {
+        return .None
+    }
+    let start: u64 = s.next_scan % n
+    for off in 0..n {
+        let idx: u64 = (start + off) % n
+        if s.states[idx] == .Pending && idx < peer_has.len && peer_has[idx] {
+            s.states[idx] = .InFlight
+            s.in_flight_pieces += 1u64
+            s.next_scan = (idx + 1u64) % n
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+/// Claims up to `max_batch` contiguous pending pieces within the same single file
+/// for high-throughput HTTP Range webseeding, or 1 piece if it spans file boundaries.
+pub fn Scheduler.claim_batch_for_webseed(mut s: Scheduler, max_batch: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n: u64 = s.total_pieces
+    if n == 0u64 || s.completed_pieces >= n {
+        return out
+    }
+    let limit: u64 = if max_batch == 0u64 { 1u64 } else { max_batch }
+    let start: u64 = s.next_scan % n
+    let found: Option<u64> = .None
+    for off in 0..n {
+        let idx: u64 = (start + off) % n
+        if s.states[idx] == .Pending {
+            found = .Some(idx)
+            break
+        }
+    }
+    let .Some(first) = found else { return out }
+
+    s.states[first] = .InFlight
+    s.in_flight_pieces += 1u64
+    out.push(first)
+
+    let first_file: Option<u64> = s.piece_single_file[first]
+    if first_file is .Some(fidx) {
+        let cur: u64 = first + 1u64
+        while out.len() < limit && cur < n {
+            if s.states[cur] != .Pending {
+                break
+            }
+            let next_file: Option<u64> = s.piece_single_file[cur]
+            if next_file != .Some(fidx) {
+                break
+            }
+            s.states[cur] = .InFlight
+            s.in_flight_pieces += 1u64
+            out.push(cur)
+            cur += 1u64
+        }
+        s.next_scan = cur % n
+    } else {
+        s.next_scan = (first + 1u64) % n
+    }
+
+    out
+}
+
+pub fn Scheduler.mark_done(mut s: Scheduler, piece_idx: u64, from_bt: bool) {
+    if piece_idx >= s.total_pieces {
+        return
+    }
+    let prev: PieceState = s.states[piece_idx]
+    if prev == .Done {
+        return
+    }
+    if prev == .InFlight && s.in_flight_pieces > 0u64 {
+        s.in_flight_pieces -= 1u64
+    }
+    let sz: u64 = s.piece_sizes[piece_idx]
+    s.states[piece_idx] = .Done
+    s.completed_pieces += 1u64
+    s.completed_bytes += sz
+    s.session_bytes += sz
+    if from_bt {
+        s.bt_bytes += sz
+    } else {
+        s.webseed_bytes += sz
+    }
+}
+
+pub fn Scheduler.release_piece(mut s: Scheduler, piece_idx: u64) {
+    if piece_idx >= s.total_pieces {
+        return
+    }
+    if s.states[piece_idx] == .InFlight {
+        s.states[piece_idx] = .Pending
+        if s.in_flight_pieces > 0u64 {
+            s.in_flight_pieces -= 1u64
+        }
+    }
+}
+
+pub fn Scheduler.record_hash_failure(mut s: Scheduler) {
+    s.hash_failures += 1u64
+}

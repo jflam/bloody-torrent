@@ -1,0 +1,277 @@
+namespace bloody_torrent
+
+@derive(std.Eq, std.Show)
+pub enum MetainfoError {
+    Bencode { err: BencodeError },
+    MissingField { name: str },
+    InvalidField { name: str },
+    UnsafePath { path: str },
+}
+
+pub struct FileEntry {
+    pub path_parts: Vec<str>,
+    pub rel_path: str,
+    pub length: u64,
+    pub offset: u64,
+}
+
+@derive(Copy, std.Eq)
+pub struct FileSlice {
+    pub file_idx: u64,
+    pub file_offset: u64,
+    pub piece_offset: u64,
+    pub len: u64,
+}
+
+pub struct TorrentMeta {
+    pub info_hash: [u8; 20],
+    pub info_hash_hex: str,
+    pub name: str,
+    pub piece_length: u64,
+    pub total_length: u64,
+    pub piece_hashes: Vec<[u8; 20]>,
+    pub files: Vec<FileEntry>,
+    pub is_multi_file: bool,
+    pub trackers: Vec<str>,
+    pub webseeds: Vec<str>,
+}
+
+priv fn validate_path_component(part: str) fails { MetainfoError } {
+    if part.is_empty() || part == "." || part == ".." || part.contains("/") || part.contains("\\") {
+        fail .UnsafePath { path: part.clone() }
+    }
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, s: str) {
+    if s.is_empty() {
+        return
+    }
+    for i in 0..xs.len() {
+        if xs[i] == s {
+            return
+        }
+    }
+    xs.push(s.clone())
+}
+
+pub fn parse_metainfo(raw: [u8]) -> TorrentMeta fails { MetainfoError } {
+    let dec: BDecoded = bencode_decode(raw) catch { err => fail .Bencode { err: err } }
+    let .Some(info_start) = dec.info_start else { fail .MissingField { name: "info" } }
+    let .Some(info_end) = dec.info_end else { fail .MissingField { name: "info" } }
+
+    let info_hash: [u8; 20] = sha1(raw[info_start..info_end])
+    let info_hash_hex: str = hex_encode(info_hash)
+
+    let .Some(info_val) = dec.value.dict_get("info") else { fail .MissingField { name: "info" } }
+
+    let .Some(name_val) = info_val.dict_get("name") else { fail .MissingField { name: "info.name" } }
+    let .Some(name) = name_val.as_str() else { fail .InvalidField { name: "info.name" } }
+    validate_path_component(name)?
+
+    let .Some(pl_val) = info_val.dict_get("piece length") else { fail .MissingField { name: "info.piece length" } }
+    let .Some(pl_i64) = pl_val.as_int() else { fail .InvalidField { name: "info.piece length" } }
+    if pl_i64 <= 0i64 {
+        fail .InvalidField { name: "info.piece length" }
+    }
+    let piece_length: u64 = pl_i64.to_u64()
+
+    let .Some(pieces_val) = info_val.dict_get("pieces") else { fail .MissingField { name: "info.pieces" } }
+    let .Some(pieces_raw) = pieces_val.as_bytes() else { fail .InvalidField { name: "info.pieces" } }
+    if pieces_raw.len == 0u64 || (pieces_raw.len % 20u64) != 0u64 {
+        fail .InvalidField { name: "info.pieces" }
+    }
+    let num_pieces: u64 = pieces_raw.len / 20u64
+    let piece_hashes: Vec<[u8; 20]> = Vec.with_capacity<[u8; 20]>(num_pieces)
+    for i in 0..num_pieces {
+        let h: [u8; 20] = [0u8; 20]
+        let base: u64 = i * 20u64
+        for j in 0..20 {
+            h[j] = pieces_raw[base + j]
+        }
+        piece_hashes.push(h)
+    }
+
+    let files: Vec<FileEntry> = []
+    let total_length: u64 = 0u64
+    let is_multi_file: bool = false
+
+    if info_val.dict_get("files") is .Some(files_val) {
+        is_multi_file = true
+        let .Some(file_list) = files_val.as_list() else { fail .InvalidField { name: "info.files" } }
+        for i in 0..file_list.len {
+            let entry_val: view BValue = file_list[i]
+            let .Some(len_val) = entry_val.dict_get("length") else { fail .MissingField { name: "info.files[].length" } }
+            let .Some(len_i64) = len_val.as_int() else { fail .InvalidField { name: "info.files[].length" } }
+            if len_i64 < 0i64 {
+                fail .InvalidField { name: "info.files[].length" }
+            }
+            let flen: u64 = len_i64.to_u64()
+
+            let .Some(path_val) = entry_val.dict_get("path") else { fail .MissingField { name: "info.files[].path" } }
+            let .Some(path_list) = path_val.as_list() else { fail .InvalidField { name: "info.files[].path" } }
+            if path_list.len == 0u64 {
+                fail .InvalidField { name: "info.files[].path" }
+            }
+            let parts: Vec<str> = Vec.with_capacity<str>(path_list.len)
+            for j in 0..path_list.len {
+                let .Some(part) = path_list[j].as_str() else { fail .InvalidField { name: "info.files[].path[]" } }
+                validate_path_component(part)?
+                parts.push(part)
+            }
+            let rel_path: str = std.text.join(parts, "/")
+            files.push(FileEntry {
+                path_parts: move parts,
+                rel_path: rel_path,
+                length: flen,
+                offset: total_length,
+            })
+            total_length += flen
+        }
+    } else {
+        let .Some(len_val) = info_val.dict_get("length") else { fail .MissingField { name: "info.length" } }
+        let .Some(len_i64) = len_val.as_int() else { fail .InvalidField { name: "info.length" } }
+        if len_i64 < 0i64 {
+            fail .InvalidField { name: "info.length" }
+        }
+        let flen: u64 = len_i64.to_u64()
+        let parts: Vec<str> = [name.clone()]
+        files.push(FileEntry {
+            path_parts: move parts,
+            rel_path: name.clone(),
+            length: flen,
+            offset: 0u64,
+        })
+        total_length = flen
+    }
+
+    let expected_pieces: u64 = if total_length == 0u64 {
+        0u64
+    } else {
+        (total_length + piece_length - 1u64) / piece_length
+    }
+    if expected_pieces != piece_hashes.len() {
+        fail .InvalidField { name: "info.pieces" }
+    }
+
+    let trackers: Vec<str> = []
+    if dec.value.dict_get("announce") is .Some(ann_val) {
+        if ann_val.as_str() is .Some(u) {
+            push_unique_str(mut trackers, u)
+        }
+    }
+    if dec.value.dict_get("announce-list") is .Some(al_val) {
+        if al_val.as_list() is .Some(tiers) {
+            for i in 0..tiers.len {
+                if tiers[i].as_list() is .Some(tier) {
+                    for j in 0..tier.len {
+                        if tier[j].as_str() is .Some(u) {
+                            push_unique_str(mut trackers, u)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let webseeds: Vec<str> = []
+    if dec.value.dict_get("url-list") is .Some(ul_val) {
+        if ul_val.as_str() is .Some(u) {
+            push_unique_str(mut webseeds, u)
+        } else if ul_val.as_list() is .Some(urls) {
+            for i in 0..urls.len {
+                if urls[i].as_str() is .Some(u) {
+                    push_unique_str(mut webseeds, u)
+                }
+            }
+        }
+    }
+
+    TorrentMeta {
+        info_hash: info_hash,
+        info_hash_hex: info_hash_hex,
+        name: name,
+        piece_length: piece_length,
+        total_length: total_length,
+        piece_hashes: move piece_hashes,
+        files: move files,
+        is_multi_file: is_multi_file,
+        trackers: move trackers,
+        webseeds: move webseeds,
+    }
+}
+
+pub fn TorrentMeta.num_pieces(meta: TorrentMeta) -> u64 {
+    meta.piece_hashes.len()
+}
+
+pub fn TorrentMeta.piece_size(meta: TorrentMeta, piece_idx: u64) -> u64 {
+    let start: u64 = piece_idx * meta.piece_length
+    let rem: u64 = meta.total_length - start
+    if rem < meta.piece_length { rem } else { meta.piece_length }
+}
+
+pub fn TorrentMeta.piece_slices(meta: TorrentMeta, piece_idx: u64) -> Vec<FileSlice> {
+    let p_start: u64 = piece_idx * meta.piece_length
+    let p_len: u64 = meta.piece_size(piece_idx)
+    let p_end: u64 = p_start + p_len
+    let slices: Vec<FileSlice> = []
+    for i in 0..meta.files.len() {
+        let f_start: u64 = meta.files[i].offset
+        let f_end: u64 = f_start + meta.files[i].length
+        if f_end <= p_start {
+            continue
+        }
+        if f_start >= p_end {
+            break
+        }
+        let ov_start: u64 = if p_start > f_start { p_start } else { f_start }
+        let ov_end: u64 = if p_end < f_end { p_end } else { f_end }
+        if ov_end > ov_start {
+            slices.push(FileSlice {
+                file_idx: i,
+                file_offset: ov_start - f_start,
+                piece_offset: ov_start - p_start,
+                len: ov_end - ov_start,
+            })
+        }
+    }
+    slices
+}
+
+/// Returns the single file index if the entire piece falls inside one file, else .None.
+pub fn TorrentMeta.piece_single_file(meta: TorrentMeta, piece_idx: u64) -> Option<(u64, u64)> {
+    let slices: Vec<FileSlice> = meta.piece_slices(piece_idx)
+    if slices.len() == 1u64 {
+        .Some((slices[0].file_idx, slices[0].file_offset))
+    } else {
+        .None
+    }
+}
+
+test "piece_slices spans file boundaries accurately" {
+    let fake_hash: [u8; 20] = [0u8; 20]
+    let meta: TorrentMeta = TorrentMeta {
+        info_hash: fake_hash,
+        info_hash_hex: "0000000000000000000000000000000000000000",
+        name: "bundle",
+        piece_length: 100u64,
+        total_length: 250u64,
+        piece_hashes: [fake_hash, fake_hash, fake_hash],
+        files: [
+            FileEntry { path_parts: ["a.bin"], rel_path: "a.bin", length: 40u64, offset: 0u64 },
+            FileEntry { path_parts: ["b.bin"], rel_path: "b.bin", length: 120u64, offset: 40u64 },
+            FileEntry { path_parts: ["c.bin"], rel_path: "c.bin", length: 90u64, offset: 160u64 },
+        ],
+        is_multi_file: true,
+        trackers: [],
+        webseeds: [],
+    }
+    let s0: Vec<FileSlice> = meta.piece_slices(0u64)
+    assert s0.len() == 2u64
+    assert s0[0].file_idx == 0u64 && s0[0].file_offset == 0u64 && s0[0].len == 40u64
+    assert s0[1].file_idx == 1u64 && s0[1].file_offset == 0u64 && s0[1].piece_offset == 40u64 && s0[1].len == 60u64
+
+    let s2: Vec<FileSlice> = meta.piece_slices(2u64)
+    assert s2.len() == 1u64
+    assert s2[0].file_idx == 2u64 && s2[0].file_offset == 40u64 && s2[0].len == 50u64
+}
